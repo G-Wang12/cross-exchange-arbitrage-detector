@@ -9,6 +9,7 @@ add_executable(cxarb_tests
     orderbook/l2_book_test.cpp
     arbitrage/detector_test.cpp
     telemetry/metrics_test.cpp
+    ui/format_test.cpp
 )
 
 find_package(Threads REQUIRED)

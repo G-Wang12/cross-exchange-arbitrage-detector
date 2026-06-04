@@ -1,6 +1,8 @@
 # Technical documentation
 
-This document describes what is implemented today, how the pieces fit together, and how the design aligns with the long-term HFT-style constraints. For build commands and CLI usage, see [README.md](../README.md).
+This document describes what is implemented today, how the pieces fit together, and how the design aligns with the long-term HFT-style constraints.
+
+**How to build and run:** [README.md](../README.md)
 
 ## Project status
 
@@ -12,9 +14,9 @@ This document describes what is implemented today, how the pieces fit together, 
 | 3 | SPSC queues | **Done** |
 | 4 | L2 order book | **Done** |
 | 5 | Arbitrage + telemetry | **Done** |
-| 6 | FTXUI / visualization | Placeholder |
+| 6 | FTXUI / visualization | **Done** |
 
-**Replay** through **arbitrage + telemetry** are implemented. Step 6 (UI) remains a stub.
+**Replay** through **arbitrage + telemetry + optional TUI** are implemented.
 
 ---
 
@@ -33,9 +35,9 @@ flowchart LR
     CONS["consumer thread\nparse + L2BookEngine"]
     BOOK["primary + baseline\nL2BookEngine"]
     ARB["ArbitrageDetector\n+ AtomicMetrics"]
-    SIM["cxarb_sim stats"]
+    OUT["cxarb_sim summary\nor FTXUI --tui"]
 
-    PCAP --> LIB --> NEXT --> ETH --> FILTER --> CLOCK --> CB --> SPSC --> CONS --> BOOK --> ARB --> SIM
+    PCAP --> LIB --> NEXT --> ETH --> FILTER --> CLOCK --> CB --> SPSC --> CONS --> BOOK --> ARB --> OUT
 ```
 
 The replay callback only **pushes** into the ring (memcpy into a pre-allocated slot). The consumer thread parses from slot storage — required because libpcap’s buffer is invalid after the callback returns.
@@ -46,52 +48,57 @@ The replay callback only **pushes** into the ring (memcpy into a pre-allocated s
 
 ```
 cross-exchange-arbitrage-detector/
-├── CMakeLists.txt              # C++20, options, subdirs
+├── CMakeLists.txt
 ├── cmake/Dependencies.cmake    # GoogleTest, libpcap, FTXUI (optional)
 ├── include/cxarb/
 │   ├── version.hpp
-│   └── replay/                 # Step 1 — public API
-│       ├── replay_mode.hpp
-│       ├── udp_packet_view.hpp
-│       ├── udp_extract.hpp
-│       └── pcap_reader.hpp
-│   ├── parser/                 # Step 2 — IEX-TP + DEEP
-│   │   ├── iex_constants.hpp
-│   │   ├── iex_tp.hpp
-│   │   └── iex_deep.hpp
-│   ├── concurrency/            # Step 3 stub
-│   ├── orderbook/              # Step 4 stub
-│   ├── arbitrage/              # Step 5 stub
-│   └── telemetry/              # Step 5–6 stub
+│   ├── replay/                 # PcapReader, UDP extract
+│   ├── parser/                 # IEX-TP + IEX DEEP
+│   ├── concurrency/            # SpscQueue, DatagramSlot
+│   ├── orderbook/              # L2BookEngine, LocalNbbo
+│   ├── arbitrage/              # ArbitrageDetector
+│   ├── telemetry/              # AtomicMetrics, snapshot()
+│   ├── app/                    # PipelineContext, pipeline handlers
+│   └── ui/                     # TUI dashboard, format helpers
 ├── src/
-│   ├── replay/
-│   │   ├── udp_extract.cpp
-│   │   └── pcap_reader.cpp     # Compiled only with CXARB_HAS_LIBPCAP
-│   ├── main.cpp                # cxarb_sim CLI
-│   └── …/*_placeholder.cpp
-├── tests/
-│   ├── smoke_test.cpp
-│   └── replay/
-│       ├── udp_extract_test.cpp
-│       └── pcap_reader_test.cpp
-└── docs/
-    └── TECHNICAL.md            # This file
+│   ├── replay/                 # udp_extract.cpp, pcap_reader.cpp
+│   ├── parser/                 # iex_tp.cpp, iex_deep.cpp
+│   ├── orderbook/              # l2_book.cpp
+│   ├── arbitrage/              # detector.cpp
+│   ├── telemetry/              # metrics.cpp
+│   ├── app/                    # pipeline.cpp
+│   ├── ui/                     # format.cpp, tui_dashboard.cpp (if FTXUI)
+│   └── main.cpp                # cxarb_sim CLI
+├── tests/                      # GoogleTest (replay, parser, book, arb, …)
+└── docs/TECHNICAL.md
 ```
 
 ### Build targets
 
 | Target | Type | Purpose |
 |--------|------|---------|
-| `cxarb` | Static library | Core code; replay implemented, rest stubbed |
-| `cxarb_sim` | Executable | Offline replay CLI |
-| `cxarb_tests` | Executable | GoogleTest suite |
-| `cxarb_tui` | Executable | Only if `-DCXARB_BUILD_UI=ON` (Step 6) |
+| `cxarb` | Static library | Replay, parser, SPSC, L2 book, arbitrage, telemetry, app pipeline, UI format (+ TUI if enabled) |
+| `cxarb_sim` | Executable | Offline replay CLI (`main.cpp`) |
+| `cxarb_tests` | Executable | GoogleTest suite (`CXARB_BUILD_TESTS`, default ON) |
+| `cxarb_tui` | Executable | Stub redirect when `-DCXARB_BUILD_UI=ON`; real UI is `cxarb_sim --tui` |
 
 ### CMake / preprocessor
 
 - **`CXARB_HAS_LIBPCAP`**: Defined on `cxarb` when libpcap is found. Gates `PcapReader` and `pcap_reader.cpp`.
+- **`CXARB_HAS_FTXUI`**: Defined when `-DCXARB_BUILD_UI=ON` and FTXUI is fetched. Gates `tui_dashboard.cpp` and `--tui` in `cxarb_sim`.
 - **`CXARB_REQUIRE_LIBPCAP`**: Optional; fails configure if libpcap is missing (default OFF).
 - libpcap is discovered via `pkg-config`, with a fallback `find_path` / `find_library` for Homebrew paths on macOS.
+
+### How to run (summary)
+
+See [README.md](../README.md) for copy-paste commands. Minimum:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build
+./build/src/cxarb_sim /path/to/capture.pcap --port 10378
+```
+
+Optional TUI: reconfigure with `-DCXARB_BUILD_UI=ON`, then `./build/src/cxarb_sim capture.pcap --tui`.
 
 ---
 
@@ -120,7 +127,7 @@ Goal: after initialization, the network/replay path must not call `new`, `malloc
 
 ### Cache locality
 
-Not applied yet to order books. `UdpPacketView` is a small POD struct (good for passing by const reference). Step 4 will introduce `alignas(64)` book arrays.
+`SymbolBook`, `BookSide`, `L2BookEngine`, `ArbitrageDetector`, and `AtomicMetrics` use `alignas(64)` where hot. `UdpPacketView` is a small POD passed by const reference into the producer callback; datagram bodies are copied into fixed `DatagramSlot` buffers for the consumer.
 
 ---
 
@@ -197,34 +204,42 @@ public:
 - **Read:** `pcap_next_ex` (portable; avoids macOS/Linux `pcap_next` signature differences).
 - **EOF handling:** Return `0` = EOF, `-2` = break. Some macOS builds return `-1` with an **empty** `pcap_geterr()` at EOF; we treat that as EOF, not failure.
 
-### IEX DEEP port default
+### IEX DEEP port filter
 
-`cxarb_sim` defaults `--port` to **14310**, a common IEX DEEP UDP port. Use `--port 0` to deliver all UDP packets in the capture (useful for debugging non-IEX traffic).
+`PcapReplayConfig::udp_port_filter` and `cxarb_sim --port` default to **0** (all UDP). Production IEX DEEP is often **10378**; ITF **32001**. Use `--port 0` when exploring an unknown capture, then narrow the filter once ports are known.
 
 ---
 
 ## Simulator (`cxarb_sim`)
 
-Thin CLI over `PcapReader`:
+CLI entry in `src/main.cpp`. It owns a `PipelineContext`, starts the consumer thread, runs `PcapReader::replay` (producer), joins the consumer, and optionally a UI thread.
 
 ```text
 cxarb_sim <pcap-file> [--mode unthrottled|realtime] [--port PORT] [--max N]
+          [--min-edge RAW] [--baseline-ask-offset RAW] [--baseline-bid-offset RAW]
+          [--tui]
 ```
 
-The sample handler sums `payload_len` for a sanity check and prints `ReplayStats`. Step 2 will replace this with parser invocation.
+Without `--tui`, prints the post-replay summary (queue, parser, book, arbitrage stats). With `--tui` (FTXUI build), stdout summary is skipped; metrics are shown in the dashboard instead.
 
 ---
 
 ## Tests
 
-| Test | What it proves |
-|------|----------------|
-| `CxarbSmoke.*` | Library links, version string |
-| `UdpExtract.*` | Synthetic Ethernet/IPv4/UDP frame parsing, VLAN ethertype rejection paths, truncation |
-| `PcapReader.ReplaysWrittenPcap` | Writes a minimal classic pcap (24-byte global header + record + 46-byte frame), replays one UDP packet on port 14310 |
-| `PcapReader.OpenFailsOnMissingFile` | Error path for bad path |
+Run: `ctest --test-dir build` or `./build/tests/cxarb_tests`.
 
-Tests compile `udp_extract` even without libpcap; pcap integration tests require `CXARB_HAS_LIBPCAP`.
+| Area | Tests (representative) |
+|------|-------------------------|
+| Smoke | `CxarbSmoke.*` — links, version |
+| Replay | `UdpExtract.*`, `PcapReader.*` — synthetic frames, minimal pcap round-trip |
+| Parser | `IexTp.*`, `IexDeep.*` — header, PLU, trade, multi-message datagram |
+| Concurrency | `SpscQueue.*` — push/pop, full queue, producer/consumer stress, datagram slot |
+| Order book | `L2Book.*`, `BookSide.*` — NBBO, event flags, level removal |
+| Arbitrage | `ArbitrageDetector.*` — cross detection, baseline offsets, invalid NBBO |
+| Telemetry | `AtomicMetrics.*` — snapshot reads published counters |
+| UI | `UiFormat.*` — price formatting, symbol trim |
+
+`udp_extract` tests build without libpcap; `PcapReader` tests require `CXARB_HAS_LIBPCAP`.
 
 ---
 
@@ -287,9 +302,13 @@ Default queue: `DatagramQueue` = `SpscQueue<DatagramSlot, 1024>` (~2 MiB of slot
 
 ### `cxarb_sim` threading
 
-1. Start **consumer** thread (drain queue, parse DEEP).
-2. **Replay** on main thread pushes datagrams.
-3. Set `replay_done`, join consumer, drain remaining slots.
+**Default (2 threads):**
+
+1. Start **consumer** thread (`consumer_thread_fn` in `app/pipeline.cpp`).
+2. **Replay** on main thread pushes datagrams via `on_packet_queued`.
+3. Set `replay_done`, join consumer (drains remaining slots).
+
+**With `--tui` (3 threads):** UI thread runs `run_tui_dashboard` until `stop` or replay ends; main sets `ui_stop` after consumer join.
 
 `SpscQueueStats`: `pushed`, `popped`, `push_failed` (full ring), `oversize_drops`.
 
@@ -312,7 +331,7 @@ Default queue: `DatagramQueue` = `SpscQueue<DatagramSlot, 1024>` (~2 MiB of slot
 
 ### Consumer integration
 
-`on_deep_message` in `main.cpp` calls `book_engine.on_deep_message()` after decode inside the consumer thread (same thread as parser today).
+`src/app/pipeline.cpp` — `consumer_thread_fn` pops `DatagramSlot`s, calls `parse_deep_datagram`, and `on_deep_message` updates both books and triggers `ArbitrageDetector::on_nbbo_pair` when a price-level update has `event_flags == 0x1`.
 
 ### Tests
 
@@ -344,17 +363,30 @@ Executable size = min of relevant bid/ask sizes; must be ≥ `min_size`.
 
 Cache-line aligned atomics: `comparisons`, `opportunities`, directional counts, `best_edge_raw`, `last_opportunity_ns`, `version`. Hot path uses `memory_order_relaxed`; `version` bumps on each opportunity (`release`). UI (Step 6) reads via `snapshot()`.
 
-Recent opportunities ring (32 slots) lives in `ArbitrageDetector` for future TUI.
+Recent opportunities ring (32 slots) is shown in the TUI “Recent signals” panel.
 
 ### CLI
 
 ```bash
 ./build/src/cxarb_sim capture.pcap --min-edge 10 --baseline-ask-offset -100
+./build/src/cxarb_sim capture.pcap --tui   # requires -DCXARB_BUILD_UI=ON
 ```
 
 ---
 
-## Planned integration (Step 6)
+## UI layer (Step 6)
+
+With `-DCXARB_BUILD_UI=ON`, `cxarb_sim --tui` runs a **third thread** alongside the main replay producer and SPSC consumer:
+
+1. **Main** — `PcapReader::replay` pushes datagrams into the SPSC queue.
+2. **Consumer** — pops, parses DEEP, updates books, runs arbitrage (`app/pipeline.cpp`).
+3. **UI** — `ui::run_tui_dashboard` polls atomics and queue depth at ~60 Hz (`ScreenInteractive::Fullscreen` + 16 ms refresh thread). No heap on the hot path; the UI only reads `telemetry::snapshot()`, `queue_stats`, book stats, and the recent-opportunity ring.
+
+The UI thread sets a shared `std::atomic<bool> stop` on `q` / Escape; main joins consumer then UI. Text summary on stdout is suppressed when `--tui` is active (alternate screen).
+
+---
+
+## Architecture overview
 
 ```mermaid
 flowchart TB
@@ -363,7 +395,7 @@ flowchart TB
         U[UDP payload view]
     end
     subgraph step2 [Step 2]
-        P[IEX DEEP parser\nAdd / Modify / Execute]
+        P[IEX DEEP parser\nPLU + Trade]
     end
     subgraph step3 [Step 3]
         Q[SPSC queue]
@@ -379,12 +411,17 @@ flowchart TB
         T[FTXUI @ 60fps]
     end
 
-    R --> U --> P --> Q --> B --> A
-    M --> T
+    R --> U
+    U --> Q
+    Q --> CONS[Consumer thread]
+    CONS --> P
+    P --> B
     B --> A
+    A --> M
+    M --> T
 ```
 
-The parser (Step 2) will read directly from `UdpPacketView::payload` without copying message bodies when messages are fully contained in one datagram. The book (Step 4) will apply Add/Modify/Execute to pre-allocated level arrays. Arbitrage (Step 5) will compare local NBBO against baseline books.
+The parser reads from copied datagram payloads in SPSC slots. The book applies IEX DEEP price-level updates to pre-allocated level arrays. Arbitrage compares primary vs baseline local NBBO (same feed today; baseline reserved for a second venue).
 
 ---
 
@@ -420,12 +457,12 @@ We do **not** download, host, or wire up an automatic fetch. `cxarb_sim` only ac
 Requirements: rights to receive the feed, capture on the correct interface/VLAN, and enough disk (DEEP can be **very** large intraday).
 
 1. Identify the NIC and multicast/unicast route for IEX DEEP in your environment (colocation doc or network team).
-2. Confirm the **UDP port** in use (this project defaults to **14310** in the CLI; your capture may differ—check IEX connectivity for your channel).
+2. Confirm the **UDP port** in use (often **10378** production DEEP, **32001** ITF—check IEX connectivity for your channel).
 3. Record with root/capabilities as required by your OS, e.g.:
 
 ```bash
 # Example only — adjust interface, host filter, and output path
-sudo tcpdump -i eth0 -s 0 -w data/iex-deep-$(date +%Y%m%d).pcap udp port 14310
+sudo tcpdump -i eth0 -s 0 -w data/iex-deep-$(date +%Y%m%d).pcap udp port 10378
 ```
 
 `dumpcap` (Wireshark) is equivalent for `.pcapng`. Prefer **snaplen 0** (full packets) so UDP payloads are not truncated.
@@ -433,20 +470,21 @@ sudo tcpdump -i eth0 -s 0 -w data/iex-deep-$(date +%Y%m%d).pcap udp port 14310
 4. Copy the file to the machine running `cxarb_sim` and replay:
 
 ```bash
-./build/src/cxarb_sim data/iex-deep-20250603.pcap --port 14310 --max 1000
+./build/src/cxarb_sim data/iex-deep-20250603.pcap --port 10378 --max 10000
 ```
 
-Use `--port 0` to count **all** UDP packets if you are unsure of the port, then narrow the filter once you inspect ports (e.g. `tcpdump -r file.pcap -n | head`).
+Use `--port 0` to deliver **all** UDP packets if you are unsure of the port, then narrow once you inspect ports (e.g. `tcpdump -r file.pcap -n | head`).
 
-### Verifying a file before Step 2
+### Verifying a capture replays correctly
 
-Until the IEX DEEP parser exists, success means the **replay pipeline** sees UDP traffic:
+| Symptom | Likely cause |
+|---------|----------------|
+| `OpenFailed` | Bad path or corrupt pcap |
+| `frames_delivered == 0` | Wrong `--port` or file has no matching UDP |
+| High `frames_parse_skip` | Non-Ethernet datalink or mostly non-UDP traffic |
+| `deep_messages == 0` but frames delivered | Port matches but payloads are not IEX DEEP (wrong feed or truncated UDP) |
 
-- `frames_delivered` > 0 with the correct `--port`
-- `frames_parse_skip` high → often wrong datalink (non-Ethernet pcap) or mostly non-UDP traffic
-- `OpenFailed` → bad path or corrupt file
-
-The same file should show non-zero `deep_messages` and PLU/trade counts when `--port` matches your capture (often **10378** production, **32001** ITF; default CLI port is **0** = all UDP).
+Success for DEEP traffic: non-zero `deep_datagrams`, `deep_messages`, and usually `price_level_buy` / `price_level_sell` with `--port` matching your capture. Use `--tui` or the text summary at end of run.
 
 ### Compliance
 
@@ -462,6 +500,8 @@ Do not commit captures to a public repo. Do not replay production feeds in unapp
 4. **Realtime clock** — best-effort wall-clock sleep, not TSC-calibrated.
 5. **libpcap optional at configure time** — without it, `cxarb_sim` exits with a message to install libpcap.
 6. **No bundled historical captures** — see [Obtaining sample data](#obtaining-sample-data).
+7. **Single capture for both books** — `baseline_book` mirrors `primary_book` until a second feed is wired.
+8. **TUI requires explicit CMake flag** — `--tui` fails at runtime if the binary was not built with `-DCXARB_BUILD_UI=ON`.
 
 ---
 

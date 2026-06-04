@@ -8,7 +8,13 @@ set(CXARB_CORE_SOURCES
     orderbook/l2_book.cpp
     arbitrage/detector.cpp
     telemetry/metrics.cpp
+    app/pipeline.cpp
+    ui/format.cpp
 )
+
+if(CXARB_FTXUI_FOUND)
+    list(APPEND CXARB_CORE_SOURCES ui/tui_dashboard.cpp)
+endif()
 
 add_library(cxarb STATIC ${CXARB_CORE_SOURCES})
 add_library(cxarb::cxarb ALIAS cxarb)
@@ -39,6 +45,5 @@ add_executable(cxarb_sim main.cpp)
 target_link_libraries(cxarb_sim PRIVATE cxarb::cxarb Threads::Threads)
 
 if(CXARB_FTXUI_FOUND)
-    add_executable(cxarb_tui ui/tui_placeholder.cpp)
-    target_link_libraries(cxarb_tui PRIVATE cxarb::cxarb)
+    add_executable(cxarb_tui ui/tui_stub.cpp)
 endif()
