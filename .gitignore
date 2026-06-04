@@ -1,0 +1,78 @@
+# --- CMake / build trees ---
+build/
+cmake-build-*/
+out/
+install/
+dist/
+_deps/
+
+# In-source CMake artifacts (avoid if someone configures in repo root)
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+CTestTestfile.cmake
+Testing/
+Makefile
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Compilation database (regenerate from build dir; often symlinked)
+compile_commands.json
+
+# --- Compiled / linked ---
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# macOS debug symbols
+*.dSYM/
+*.dSYM
+
+# --- Language tooling caches ---
+.cache/
+*.idx
+.clangd/
+
+# --- IDEs / editors ---
+.idea/
+.vscode/
+*.swp
+*~
+*.bak
+*.orig
+*.rej
+# Cursor local state (rules/settings you may want in repo — remove this line if you commit .cursor/)
+.cursor/
+
+# --- Test / coverage / sanitizers ---
+*.gcda
+*.gcno
+*.gcov
+coverage/
+*.profraw
+*.profdata
+lcov.info
+
+# --- macOS ---
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# --- Local market-data captures (large, licensed) ---
+*.pcap
+*.pcapng
+data/
+
+# --- Logs / temp ---
+*.log
+tmp/
