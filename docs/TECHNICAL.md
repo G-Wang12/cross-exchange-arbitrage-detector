@@ -8,13 +8,13 @@ This document describes what is implemented today, how the pieces fit together, 
 |------|-----------|--------|
 | 0 | CMake scaffold, placeholders, GoogleTest | Done |
 | 1 | Pcap replay + UDP extraction | **Done** |
-| 2 | IEX-TP / IEX DEEP parser | Placeholder headers only |
-| 3 | SPSC queues | Placeholder |
-| 4 | L2 order book | Placeholder |
-| 5 | Arbitrage + telemetry | Placeholder |
+| 2 | IEX-TP / IEX DEEP parser | **Done** |
+| 3 | SPSC queues | **Done** |
+| 4 | L2 order book | **Done** |
+| 5 | Arbitrage + telemetry | **Done** |
 | 6 | FTXUI / visualization | Placeholder |
 
-Only the **replay** layer is functional code. Everything else exists as empty translation units and header stubs so later steps can land without reshaping the tree.
+**Replay** through **arbitrage + telemetry** are implemented. Step 6 (UI) remains a stub.
 
 ---
 
@@ -28,13 +28,17 @@ flowchart LR
     ETH["extract_udp_payload\nEthernet → IPv4 → UDP"]
     FILTER["Port filter\noptional"]
     CLOCK["Replay clock\noptional sleep"]
-    CB["PacketHandler callback\nUdpPacketView"]
-    SIM["cxarb_sim\n(diagnostics)"]
+    CB["UdpPacketView"]
+    SPSC["SpscQueue\nDatagramSlot copy"]
+    CONS["consumer thread\nparse + L2BookEngine"]
+    BOOK["primary + baseline\nL2BookEngine"]
+    ARB["ArbitrageDetector\n+ AtomicMetrics"]
+    SIM["cxarb_sim stats"]
 
-    PCAP --> LIB --> NEXT --> ETH --> FILTER --> CLOCK --> CB --> SIM
+    PCAP --> LIB --> NEXT --> ETH --> FILTER --> CLOCK --> CB --> SPSC --> CONS --> BOOK --> ARB --> SIM
 ```
 
-In production shape (Steps 2–5), the callback will not print stats in `main`; it will push fixed-size events into an SPSC queue consumed by a parser/book thread. Step 1 deliberately stops at **raw UDP payload delivery**.
+The replay callback only **pushes** into the ring (memcpy into a pre-allocated slot). The consumer thread parses from slot storage — required because libpcap’s buffer is invalid after the callback returns.
 
 ---
 
@@ -51,7 +55,10 @@ cross-exchange-arbitrage-detector/
 │       ├── udp_packet_view.hpp
 │       ├── udp_extract.hpp
 │       └── pcap_reader.hpp
-│   ├── parser/                 # Step 2 stub
+│   ├── parser/                 # Step 2 — IEX-TP + DEEP
+│   │   ├── iex_constants.hpp
+│   │   ├── iex_tp.hpp
+│   │   └── iex_deep.hpp
 │   ├── concurrency/            # Step 3 stub
 │   ├── orderbook/              # Step 4 stub
 │   ├── arbitrage/              # Step 5 stub
@@ -109,7 +116,7 @@ Goal: after initialization, the network/replay path must not call `new`, `malloc
 
 ### Lock-free concurrency
 
-Not used yet. Step 3 will connect replay output to downstream threads via SPSC rings.
+`SpscQueue` connects the replay producer to a parser consumer thread. `head_` and `tail_` live on separate cache lines; `try_push` / `try_pop` use acquire/release ordering. No mutexes on the hot path.
 
 ### Cache locality
 
@@ -221,7 +228,133 @@ Tests compile `udp_extract` even without libpcap; pcap integration tests require
 
 ---
 
-## Planned integration (Steps 2–6)
+## Parser layer (Step 2)
+
+### IEX DEEP vs “Add / Modify / Execute”
+
+The original roadmap used ITCH-style wording. **IEX DEEP v1.x** is a **price-level** feed, not per-order:
+
+| Roadmap term | DEEP equivalent | Message type |
+|--------------|-----------------|--------------|
+| Add / update level | Price Level Update | `'8'` buy, `'5'` sell |
+| Remove level | PLU with `size == 0` | same |
+| Execute (fill) | Trade Report | `'T'` (0x54) |
+
+`BookUpdateKind` in `iex_deep.hpp` exposes this mapping for Step 4.
+
+### Framing: IEX-TP then DEEP messages
+
+Each UDP payload:
+
+1. **40-byte IEX-TP header** (`parse_iex_tp_header`) — protocol id `0x8004`, `payload_length`, `message_count`, sequence, send time, etc.
+2. **Message region** — repeated records: `uint16` **message length** (length of following message *data*), then message data starting with **message type** byte.
+
+`parse_deep_datagram()` walks the region and invokes `DeepMessageHandler` with a `DeepMessageView` (pointer + length into the datagram). No heap allocations.
+
+### Decoders (book-relevant)
+
+| Function | Message | Size |
+|----------|---------|------|
+| `decode_price_level_update` | `'8'` / `'5'` | 30 bytes |
+| `decode_trade_report` | `'T'` | 38 bytes |
+
+Fields match IEX DEEP v1.08: `Timestamp` (i64 ns), 8-char symbol, `Size` (u32), `Price` (i64, 4 implied decimals). PLU includes `event_flags` (0 = book in transition, 1 = event complete).
+
+### Stats
+
+`DeepParseStats` — per-datagram counts for PLU buy/sell, trades, system events, unknown types, parse errors.
+
+### Tests
+
+`tests/parser/iex_deep_test.cpp` uses spec byte examples for PLU and Trade Report, plus multi-message datagram and truncation cases.
+
+---
+
+## Concurrency layer (Step 3)
+
+### `SpscQueue<T, Capacity>`
+
+- Power-of-two `Capacity`; usable slots = `Capacity - 1`.
+- **Producer only:** `try_push` — `tail` relaxed, `head` acquire, write slot, `tail` release.
+- **Consumer only:** `try_pop` — `head` relaxed, `tail` acquire, move slot, `head` release.
+- `head_` and `tail_` are `alignas(64)` atomics; slot array is cache-line aligned.
+
+### `DatagramSlot`
+
+Fixed-size record (`kMaxDatagramPayload = 2048`) copied from `UdpPacketView` via `assign_from()`. `as_view()` rebuilds a view into slot storage for the parser.
+
+Default queue: `DatagramQueue` = `SpscQueue<DatagramSlot, 1024>` (~2 MiB of slot storage, allocated with the queue at startup — not per packet).
+
+### `cxarb_sim` threading
+
+1. Start **consumer** thread (drain queue, parse DEEP).
+2. **Replay** on main thread pushes datagrams.
+3. Set `replay_done`, join consumer, drain remaining slots.
+
+`SpscQueueStats`: `pushed`, `popped`, `push_failed` (full ring), `oversize_drops`.
+
+### Tests
+
+`tests/concurrency/spsc_queue_test.cpp` — single-thread, full queue, 50k-item stress with two threads, datagram round-trip.
+
+---
+
+## Order book layer (Step 4)
+
+### `L2BookEngine`
+
+- Fixed table of up to **128** symbols (`SymbolBook`), keyed by 8-byte IEX symbol.
+- Each symbol has **bid** and **ask** `BookSide` arrays (max **64** price levels per side), `alignas(64)`.
+- **Price level updates** upsert `(price_raw, size)`; `size == 0` removes the level.
+- **Local NBBO** refreshed when IEX `event_flags == 0x1` (event complete). `LocalNbbo::valid` requires both bid and ask.
+- **Trade reports** increment stats only (DEEP trades do not mutate the price-level book).
+- No heap in `on_deep_message` — linear scan over ≤64 levels and ≤128 symbols.
+
+### Consumer integration
+
+`on_deep_message` in `main.cpp` calls `book_engine.on_deep_message()` after decode inside the consumer thread (same thread as parser today).
+
+### Tests
+
+`tests/orderbook/l2_book_test.cpp` — NBBO formation, deferred refresh on `event_flags == 0`, level removal, best bid/ask.
+
+---
+
+## Arbitrage and telemetry (Step 5)
+
+### Two-book model (single capture today)
+
+| Book | Role |
+|------|------|
+| `primary_book` | Venue under test (IEX DEEP from pcap) |
+| `baseline_book` | Comparison venue — same feed today; second pcap/live feed later |
+
+On each price-level update with `event_flags == 0x1`, if both books have a valid NBBO for the symbol, `ArbitrageDetector::on_nbbo_pair` runs.
+
+### Detection rules (IEX raw prices, 4 implied decimals)
+
+- **Buy baseline / sell primary:** `primary.bid > baseline.ask + min_edge_raw`
+- **Buy primary / sell baseline:** `baseline.bid > primary.ask + min_edge_raw`
+
+Executable size = min of relevant bid/ask sizes; must be ≥ `min_size`.
+
+`--baseline-ask-offset` / `--baseline-bid-offset` shift baseline quotes at compare time for synthetic demos without a second capture.
+
+### `AtomicMetrics`
+
+Cache-line aligned atomics: `comparisons`, `opportunities`, directional counts, `best_edge_raw`, `last_opportunity_ns`, `version`. Hot path uses `memory_order_relaxed`; `version` bumps on each opportunity (`release`). UI (Step 6) reads via `snapshot()`.
+
+Recent opportunities ring (32 slots) lives in `ArbitrageDetector` for future TUI.
+
+### CLI
+
+```bash
+./build/src/cxarb_sim capture.pcap --min-edge 10 --baseline-ask-offset -100
+```
+
+---
+
+## Planned integration (Step 6)
 
 ```mermaid
 flowchart TB
@@ -313,7 +446,7 @@ Until the IEX DEEP parser exists, success means the **replay pipeline** sees UDP
 - `frames_parse_skip` high → often wrong datalink (non-Ethernet pcap) or mostly non-UDP traffic
 - `OpenFailed` → bad path or corrupt file
 
-After Step 2, the same file should drive Add/Modify/Execute parsing; malformed or truncated payloads will show up in parser stats (to be added).
+The same file should show non-zero `deep_messages` and PLU/trade counts when `--port` matches your capture (often **10378** production, **32001** ITF; default CLI port is **0** = all UDP).
 
 ### Compliance
 
@@ -324,8 +457,8 @@ Do not commit captures to a public repo. Do not replay production feeds in unapp
 ## Known limitations
 
 1. **IPv4 Ethernet only** in `extract_udp_payload`.
-2. **Single-threaded replay** — no SPSC handoff yet.
-3. **No IEX parsing** — payload bytes are opaque.
+2. **Back-pressure** — full queue drops datagrams (`push_failed`); no blocking producer yet.
+3. **Administrative DEEP messages** are counted but not fully decoded (directory, halts, etc.).
 4. **Realtime clock** — best-effort wall-clock sleep, not TSC-calibrated.
 5. **libpcap optional at configure time** — without it, `cxarb_sim` exits with a message to install libpcap.
 6. **No bundled historical captures** — see [Obtaining sample data](#obtaining-sample-data).

@@ -3,11 +3,11 @@
 set(CXARB_CORE_SOURCES
     replay/udp_extract.cpp
     replay/pcap_reader.cpp
-    parser/iex_deep_placeholder.cpp
-    concurrency/spsc_placeholder.cpp
-    orderbook/l2_book_placeholder.cpp
-    arbitrage/detector_placeholder.cpp
-    telemetry/metrics_placeholder.cpp
+    parser/iex_tp.cpp
+    parser/iex_deep.cpp
+    orderbook/l2_book.cpp
+    arbitrage/detector.cpp
+    telemetry/metrics.cpp
 )
 
 add_library(cxarb STATIC ${CXARB_CORE_SOURCES})
@@ -32,9 +32,11 @@ if(CXARB_FTXUI_FOUND)
     target_link_libraries(cxarb PRIVATE ftxui::screen ftxui::dom ftxui::component)
 endif()
 
+find_package(Threads REQUIRED)
+
 # Simulator binary (pcap replay entrypoint — wired in Step 1)
 add_executable(cxarb_sim main.cpp)
-target_link_libraries(cxarb_sim PRIVATE cxarb::cxarb)
+target_link_libraries(cxarb_sim PRIVATE cxarb::cxarb Threads::Threads)
 
 if(CXARB_FTXUI_FOUND)
     add_executable(cxarb_tui ui/tui_placeholder.cpp)

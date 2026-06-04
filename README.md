@@ -14,10 +14,10 @@ Low-latency, cross-exchange equity arbitrage detector in **C++20**. Market data 
 ## Components (incremental build)
 
 1. **Replay** — `libpcap`, UDP extraction, replay clock  
-2. **Parser** — Zero-copy IEX-TP / IEX DEEP  
-3. **Concurrency** — SPSC queues  
-4. **Order book** — Pre-allocated L2 + local NBBO  
-5. **Arbitrage** — Detection + telemetry atomics  
+2. **Parser** — Zero-copy IEX-TP / IEX DEEP (price-level + trades)  
+3. **Concurrency** — SPSC queues (done)  
+4. **Order book** — Pre-allocated L2 + local NBBO (done)  
+5. **Arbitrage** — Detection + telemetry atomics (done)  
 6. **UI** — FTXUI @ 60fps  
 
 For architecture, data flow, API reference, constraint mapping, and **how to obtain pcap captures**, see **[docs/TECHNICAL.md](docs/TECHNICAL.md)**.
@@ -58,16 +58,18 @@ ctest --test-dir build
 ## Replay CLI (Step 1)
 
 ```bash
-./build/src/cxarb_sim capture.pcap --mode unthrottled --port 14310 --max 0
+./build/src/cxarb_sim capture.pcap --mode unthrottled --port 10378 --max 0
 ```
 
 | Flag | Description |
 |------|-------------|
 | `--mode unthrottled` | Full-speed backtest (default) |
 | `--mode realtime` | Wall-clock 1× pacing from capture timestamps |
-| `--port N` | UDP port filter (default `14310`, IEX DEEP); `0` = all UDP |
+| `--port N` | UDP port filter (`0` = all UDP; IEX DEEP often **10378**, ITF **32001**) |
 | `--max N` | Stop after N delivered packets |
+
+Replay prints DEEP message counts (price-level updates, trade reports, etc.). See [docs/TECHNICAL.md](docs/TECHNICAL.md#parser-layer-step-2).
 
 ## Status
 
-**Step 1 complete** — offline pcap replay, zero-copy UDP extraction, realtime/unthrottled modes. **Step 2** (IEX DEEP parser) is next.
+**Steps 1–5 complete** — full pipeline through cross-book arb detection and atomic telemetry. **Step 6** (FTXUI) is next.
